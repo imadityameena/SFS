@@ -36,6 +36,10 @@ export const api = {
 
   getKeys: () => request('/keys'),
   saveKeys: (bundle) => request('/keys', { method: 'POST', json: bundle }),
+  resetPassphrase: (update) => request('/keys/passphrase', { method: 'PUT', json: update }),
+  replaceRecovery: (recovery) => request('/keys/recovery', { method: 'PUT', json: { recovery } }),
+
+  lookupUser: (login) => request(`/users/lookup?login=${encodeURIComponent(login)}`),
 
   listFiles: () => request('/files'),
   uploadFile: (encrypted) => {
@@ -49,4 +53,10 @@ export const api = {
   },
   downloadBlob: (id) => request(`/files/${id}/blob`, { raw: true }),
   deleteFile: (id) => request(`/files/${id}`, { method: 'DELETE' }),
+
+  listShares: (id) => request(`/files/${id}/shares`),
+  shareFile: (id, recipientId, wrappedKey) =>
+    request(`/files/${id}/shares`, { method: 'POST', json: { recipientId, wrappedKey } }),
+  removeShare: (id, recipientId) =>
+    request(`/files/${id}/shares/${encodeURIComponent(recipientId)}`, { method: 'DELETE' }),
 };

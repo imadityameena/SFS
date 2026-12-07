@@ -5,8 +5,14 @@ The server (and AWS S3) only ever store ciphertext, so not even the server
 operator can read your files (zero-knowledge design).
 
 - **File encryption:** AES-256-GCM, a fresh random key per file
-- **Key exchange:** each file key is encrypted with the user's RSA-OAEP 3072-bit public key (hybrid encryption)
+- **Key exchange:** each file key is wrapped for the user's ECDH P-256 public key (ephemeral ECDH + HKDF-SHA256 + AES-KW).
+  Vaults created before ECC support keep using RSA-OAEP 3072, and both kinds can share with each other.
 - **Private key protection:** encrypted with a key derived from the user's vault passphrase (PBKDF2-SHA256, 600,000 rounds)
+- **Recovery codes:** 8 one-time codes made in the browser; each protects its own copy of the private key, so a
+  forgotten passphrase can be reset without the server ever being able to do it
+- **Sharing:** the owner's browser unwraps a file key and wraps it again for the recipient's public key.
+  The file is not copied or re-encrypted, and the server never sees the key. Key fingerprints let users check
+  that the server did not swap a public key.
 - **Login:** OAuth2 (GitHub) → server issues a JWT for API calls
 - **Storage:** Backblaze B2 (or AWS S3 / any S3-compatible service, or MongoDB GridFS), or local disk for testing
 - **Database:** MongoDB Atlas when deployed, a JSON file for local testing
@@ -21,16 +27,20 @@ secure-file-storage/
 │   ├── src/crypto/cryptoService.js   ← all encryption/decryption logic
 │   ├── src/api/client.js             fetch wrapper (adds the JWT)
 │   ├── src/pages/Login.jsx           OAuth / dev login
-│   ├── src/pages/Vault.jsx           create or unlock the key pair
-│   ├── src/pages/Files.jsx           upload, list, download, delete
-│   ├── src/pages/Benchmark.jsx       encryption performance test
+│   ├── src/pages/Vault.jsx           create, unlock or recover the key pair
+│   ├── src/pages/Files.jsx           upload, list, download, share, delete
+│   ├── src/pages/Security.jsx        key fingerprint, new recovery codes
+│   ├── src/pages/Benchmark.jsx       encryption performance test, RSA vs ECC
+│   ├── src/components/ShareDialog.jsx share a file / revoke access
+│   ├── src/components/RecoveryCodes.jsx shows recovery codes once
 │   ├── src/components/ServerView.jsx shows what the server stores
 │   └── tests/crypto.test.js          unit tests for the crypto module
 ├── server/                      Express backend
 │   ├── src/index.js                  app entry
 │   ├── src/routes/auth.js            OAuth2 (GitHub) + JWT issuing
-│   ├── src/routes/keys.js            store/fetch the encrypted key bundle
-│   ├── src/routes/files.js           upload/download encrypted blobs
+│   ├── src/routes/keys.js            store/fetch the encrypted key bundle, recovery slots
+│   ├── src/routes/files.js           upload/download encrypted blobs, shares
+│   ├── src/routes/users.js           look up a user's public key to share with
 │   ├── src/middleware/auth.js        JWT verification
 │   ├── src/storage/                  local disk, MongoDB GridFS or S3 driver
 │   └── src/db.js                     JSON file (local) or MongoDB (deployed)
@@ -116,7 +126,7 @@ Files go to Backblaze B2, the database to MongoDB Atlas, and the app runs on Ren
 ## Testing
 
 ```bash
-# Unit tests for the crypto module (9 tests)
+# Unit tests for the crypto module (22 tests)
 cd client && npm test
 
 # End-to-end + zero-knowledge check (server must be running with ALLOW_DEV_LOGIN=true)
@@ -127,11 +137,15 @@ MONGODB_URI=mongodb://... node scripts/zero-knowledge-check.mjs
 ```
 
 The in-app **Benchmark** tab measures encryption/decryption time for 1–50 MB
-files and can export the results as CSV.
+files and can export the results as CSV. It also compares RSA-3072 and ECDH P-256:
+key generation, wrapping and unwrapping a file key, and key sizes.
 
 ## Known limitations
 
-- Forgetting the vault passphrase means the files are lost forever (by design: there is no server-side recovery).
+- Forgetting the vault passphrase AND losing every recovery code means the files are lost forever (by design: there is no server-side recovery).
+- Revoking a share stops future downloads, but cannot take back a copy or file key the recipient already has.
+- Users are found by GitHub username (or dev login name). The server could hand out a fake public key;
+  comparing fingerprints (Security tab) out of band detects this.
+- Existing RSA vaults are not converted to ECC (that would mean re-wrapping every file key).
 - Files are encrypted in memory in one go, so very large files (hundreds of MB) are not supported; the limit is 50 MB by default.
 - File sizes and upload times are visible to the server (only contents and names are hidden).
-- Sharing files between users is not implemented (possible future work: wrap the file key with the other user's public key).

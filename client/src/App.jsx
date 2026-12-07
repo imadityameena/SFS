@@ -6,11 +6,12 @@ import Login from './pages/Login.jsx';
 import Vault from './pages/Vault.jsx';
 import Files from './pages/Files.jsx';
 import Benchmark from './pages/Benchmark.jsx';
+import Security from './pages/Security.jsx';
 
-// Screens:  Login  ->  Vault (create / unlock keys)  ->  Files | Benchmark
+// Screens:  Login  ->  Vault (create / unlock / recover keys)  ->  Files | Benchmark | Security
 export default function App() {
   const [user, setUser] = useState(null);
-  const [keys, setKeys] = useState(null); // { publicKey, privateKey } – memory only
+  const [keys, setKeys] = useState(null); // { algorithm, publicKey, publicKeyB64, privateKey } – memory only
   const [tab, setTab] = useState('files');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -73,6 +74,13 @@ export default function App() {
               >
                 Benchmark
               </button>
+              <button
+                className={tab === 'security' ? 'is-active' : ''}
+                aria-current={tab === 'security' ? 'page' : undefined}
+                onClick={() => setTab('security')}
+              >
+                Security
+              </button>
             </nav>
           )}
 
@@ -112,7 +120,9 @@ export default function App() {
             }}
           />
         ) : tab === 'files' ? (
-          <Files keys={keys} />
+          <Files keys={keys} user={user} />
+        ) : tab === 'security' ? (
+          <Security keys={keys} />
         ) : (
           <Benchmark keys={keys} />
         )}

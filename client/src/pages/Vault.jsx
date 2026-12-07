@@ -1,7 +1,8 @@
 import { useState } from 'react';
 import { api } from '../api/client.js';
-import { createKeyBundle, unlockKeyBundle } from '../crypto/cryptoService.js';
+import { createKeyBundle, unlockKeyBundle, recoverWithCode } from '../crypto/cryptoService.js';
 import { Icon, Spinner } from '../components/icons.jsx';
+import RecoveryCodes from '../components/RecoveryCodes.jsx';
 
 const MIN_LENGTH = 10;
 const STRENGTH = [
@@ -23,7 +24,7 @@ function strength(p) {
   return Math.min(score, 4);
 }
 
-function PasswordInput({ id, value, onChange, autoFocus, autoComplete, describedBy }) {
+export function PasswordInput({ id, value, onChange, autoFocus, autoComplete, describedBy }) {
   const [show, setShow] = useState(false);
   return (
     <div className="input-wrap">
@@ -50,35 +51,73 @@ function PasswordInput({ id, value, onChange, autoFocus, autoComplete, described
   );
 }
 
-// First visit: create an RSA key pair and protect it with a passphrase.
-// Later visits: download the encrypted key bundle and unlock it.
+function StrengthMeter({ id, pass }) {
+  if (!pass) return null;
+  const level = strength(pass);
+  return (
+    <div id={id} className={`meter tone-${STRENGTH[level].tone}`} aria-live="polite">
+      <div className="meter-track">
+        <span style={{ width: `${(Math.max(level, 0.5) / 4) * 100}%` }} />
+      </div>
+      <span className="meter-label">{STRENGTH[level].label}</span>
+    </div>
+  );
+}
+
+// Screens:
+//   create    first visit: make a key pair, protect it with a passphrase
+//   codes     right after create: show the recovery codes once
+//   unlock    later visits: download the encrypted key bundle and unlock it
+//   recover   forgot passphrase: recovery code + new passphrase
+//   recovered confirmation after a recovery
 export default function Vault({ hasKeys, onUnlocked }) {
+  const [mode, setMode] = useState(hasKeys ? 'unlock' : 'create');
   const [pass, setPass] = useState('');
   const [confirm, setConfirm] = useState('');
+  const [code, setCode] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [pending, setPending] = useState(null); // { keys, codes } or { keys, left }
 
-  const level = strength(pass);
-  const mismatch = !hasKeys && confirm.length > 0 && confirm !== pass;
+  const choosing = mode === 'create' || mode === 'recover'; // a new passphrase is being set
+  const mismatch = choosing && confirm.length > 0 && confirm !== pass;
+
+  function go(next) {
+    setMode(next);
+    setPass('');
+    setConfirm('');
+    setCode('');
+    setError('');
+  }
 
   async function submit(e) {
     e.preventDefault();
     setError('');
 
-    if (!hasKeys) {
+    if (choosing) {
       if (pass.length < MIN_LENGTH) return setError(`Use at least ${MIN_LENGTH} characters.`);
       if (pass !== confirm) return setError('Passphrases do not match.');
     }
 
     setBusy(true);
     try {
-      if (hasKeys) {
+      if (mode === 'unlock') {
         const bundle = await api.getKeys();
         onUnlocked(await unlockKeyBundle(bundle, pass));
-      } else {
-        const { bundle, publicKey, privateKey } = await createKeyBundle(pass);
+      } else if (mode === 'create') {
+        const { bundle, recoveryCodes, ...keys } = await createKeyBundle(pass);
         await api.saveKeys(bundle);
-        onUnlocked({ publicKey, privateKey });
+        setPending({ keys, codes: recoveryCodes });
+        setMode('codes');
+      } else if (mode === 'recover') {
+        const bundle = await api.getKeys();
+        const r = await recoverWithCode(bundle, code, pass);
+        const { recoveryCodesLeft } = await api.resetPassphrase({
+          ...r.passphraseUpdate,
+          usedRecoveryId: r.usedRecoveryId,
+        });
+        setPending({ keys: r.keys, left: recoveryCodesLeft });
+        setMode('recovered');
       }
     } catch (err) {
       setError(err.message);
@@ -87,62 +126,114 @@ export default function Vault({ hasKeys, onUnlocked }) {
     }
   }
 
+  if (mode === 'codes') {
+    return (
+      <div className="narrow-page">
+        <div className="card form-card">
+          <div>
+            <h1>Save your recovery codes</h1>
+            <p className="muted">Your vault is ready. These codes are your only way back in if you forget the passphrase.</p>
+          </div>
+          <RecoveryCodes codes={pending.codes} onDone={() => onUnlocked(pending.keys)} doneLabel="Open my files" />
+        </div>
+      </div>
+    );
+  }
+
+  if (mode === 'recovered') {
+    return (
+      <div className="narrow-page">
+        <div className="card form-card">
+          <div>
+            <h1>Passphrase reset</h1>
+            <p className="muted">Use your new passphrase from now on.</p>
+          </div>
+          <p className={`notice ${pending.left > 2 ? 'notice-ok' : 'notice-warn'}`}>
+            The code you used no longer works. You have {pending.left} recovery{' '}
+            {pending.left === 1 ? 'code' : 'codes'} left
+            {pending.left <= 2 ? '. Make a new set on the Security tab.' : '.'}
+          </p>
+          <button className="btn btn-primary btn-block" onClick={() => onUnlocked(pending.keys)}>
+            Open my files
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  const title = {
+    unlock: 'Unlock your files',
+    create: 'Set a vault passphrase',
+    recover: 'Reset your passphrase',
+  }[mode];
+  const intro = {
+    unlock: 'Enter your vault passphrase. Your private key is decrypted in this tab only.',
+    create: 'This passphrase encrypts your private key. You will need it each time you sign in.',
+    recover: 'Enter one of your recovery codes and choose a new passphrase. Your files stay as they are.',
+  }[mode];
+  const action = {
+    unlock: busy ? 'Unlocking' : 'Unlock',
+    create: busy ? 'Generating keys' : 'Create vault',
+    recover: busy ? 'Resetting' : 'Reset passphrase',
+  }[mode];
+
   return (
     <div className="narrow-page">
       <form className="card form-card" onSubmit={submit}>
         <div>
-          <h1>{hasKeys ? 'Unlock your files' : 'Set a vault passphrase'}</h1>
-          <p className="muted">
-            {hasKeys
-              ? 'Enter your vault passphrase. Your private key is decrypted in this tab only.'
-              : 'This passphrase encrypts your private key. You will need it each time you sign in.'}
-          </p>
+          <h1>{title}</h1>
+          <p className="muted">{intro}</p>
         </div>
 
-        {!hasKeys && (
+        {mode === 'create' && (
           <p className="body-note">
-            An RSA-3072 key pair is generated in this browser. The private key is encrypted with
-            your passphrase (PBKDF2-SHA256, 600,000 iterations) before it is stored on the server.
+            An ECDH P-256 key pair is generated in this browser. The private key is encrypted with
+            your passphrase (PBKDF2-SHA256, 600,000 iterations) and with 8 one-time recovery codes
+            before it is stored on the server.
           </p>
         )}
 
+        {mode === 'recover' && (
+          <div className="field">
+            <label htmlFor="code">Recovery code</label>
+            <input
+              id="code"
+              className="input mono"
+              value={code}
+              onChange={(e) => setCode(e.target.value)}
+              placeholder="XXXXX-XXXXX-XXXXX-XXXXX"
+              autoComplete="off"
+              spellCheck={false}
+              autoFocus
+            />
+          </div>
+        )}
+
         <div className="field">
-          <label htmlFor="pass">Passphrase</label>
+          <label htmlFor="pass">{mode === 'recover' ? 'New passphrase' : 'Passphrase'}</label>
           <PasswordInput
             id="pass"
             value={pass}
             onChange={setPass}
-            autoFocus
-            autoComplete={hasKeys ? 'current-password' : 'new-password'}
-            describedBy={!hasKeys ? 'pass-strength' : undefined}
+            autoFocus={mode !== 'recover'}
+            autoComplete={mode === 'unlock' ? 'current-password' : 'new-password'}
+            describedBy={choosing ? 'pass-strength' : undefined}
           />
-          {!hasKeys && pass.length > 0 && (
-            <div id="pass-strength" className={`meter tone-${STRENGTH[level].tone}`} aria-live="polite">
-              <div className="meter-track">
-                <span style={{ width: `${(Math.max(level, 0.5) / 4) * 100}%` }} />
-              </div>
-              <span className="meter-label">{STRENGTH[level].label}</span>
-            </div>
-          )}
+          {choosing && <StrengthMeter id="pass-strength" pass={pass} />}
         </div>
 
-        {!hasKeys && (
+        {choosing && (
           <div className="field">
             <label htmlFor="confirm">Confirm passphrase</label>
-            <PasswordInput
-              id="confirm"
-              value={confirm}
-              onChange={setConfirm}
-              autoComplete="new-password"
-            />
+            <PasswordInput id="confirm" value={confirm} onChange={setConfirm} autoComplete="new-password" />
             {mismatch && <span className="field-error">Passphrases do not match.</span>}
           </div>
         )}
 
-        {!hasKeys && (
+        {mode === 'create' && (
           <p className="notice notice-warn">
-            The passphrase is never sent to the server. If you forget it, your files cannot be
-            recovered.
+            The passphrase is never sent to the server. If you forget it and lose your recovery
+            codes, your files cannot be recovered.
           </p>
         )}
 
@@ -152,16 +243,24 @@ export default function Vault({ hasKeys, onUnlocked }) {
           </p>
         )}
 
-        <button className="btn btn-primary btn-block" disabled={busy || !pass}>
+        <button
+          className="btn btn-primary btn-block"
+          disabled={busy || !pass || (mode === 'recover' && !code)}
+        >
           {busy && <Spinner size={14} />}
-          {busy
-            ? hasKeys
-              ? 'Unlocking'
-              : 'Generating keys'
-            : hasKeys
-              ? 'Unlock'
-              : 'Create vault'}
+          {action}
         </button>
+
+        {mode === 'unlock' && (
+          <button type="button" className="link-btn" onClick={() => go('recover')}>
+            Forgot your passphrase? Use a recovery code
+          </button>
+        )}
+        {mode === 'recover' && (
+          <button type="button" className="link-btn" onClick={() => go('unlock')}>
+            Back to unlock
+          </button>
+        )}
       </form>
     </div>
   );

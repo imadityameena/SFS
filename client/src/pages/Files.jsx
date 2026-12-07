@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { api } from '../api/client.js';
 import { encryptFile, decryptFile, decryptMetadata } from '../crypto/cryptoService.js';
 import ServerView from '../components/ServerView.jsx';
+import ShareDialog from '../components/ShareDialog.jsx';
 import { Icon, Spinner } from '../components/icons.jsx';
 
 export function formatBytes(n) {
@@ -17,7 +18,7 @@ function fileType(name) {
 
 const dateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
 
-export default function Files({ keys }) {
+export default function Files({ keys, user }) {
   const [items, setItems] = useState(null); // null = loading, then [{ record, meta }]
   const [query, setQuery] = useState('');
   const [status, setStatus] = useState(null); // { type: 'busy' | 'ok' | 'error', text }
@@ -25,6 +26,7 @@ export default function Files({ keys }) {
   const [workingId, setWorkingId] = useState(null);
   const [dragging, setDragging] = useState(false);
   const [inspect, setInspect] = useState(null);
+  const [sharing, setSharing] = useState(null);
   const inputRef = useRef();
   const dragDepth = useRef(0);
 
@@ -148,12 +150,16 @@ export default function Files({ keys }) {
   }
 
   async function handleDelete({ record, meta }) {
-    if (!confirm(`Delete "${meta.name}"? This cannot be undone.`)) return;
+    const question = record.owned
+      ? `Delete "${meta.name}"? This cannot be undone${record.shareCount ? ', and the people you shared it with lose access' : ''}.`
+      : `Remove "${meta.name}" from your files? The owner keeps it, and would have to share it again.`;
+    if (!confirm(question)) return;
     setWorkingId(record.id);
     try {
-      await api.deleteFile(record.id);
+      if (record.owned) await api.deleteFile(record.id);
+      else await api.removeShare(record.id, user.id);
       setItems((prev) => prev.filter((i) => i.record.id !== record.id));
-      setStatus({ type: 'ok', text: `Deleted ${meta.name}.` });
+      setStatus({ type: 'ok', text: `${record.owned ? 'Deleted' : 'Removed'} ${meta.name}.` });
     } catch (err) {
       setStatus({ type: 'error', text: err.message });
     } finally {
@@ -162,7 +168,9 @@ export default function Files({ keys }) {
   }
 
   const list = items || [];
-  const totalSize = list.reduce((sum, i) => sum + i.record.size, 0);
+  const owned = list.filter((i) => i.record.owned);
+  const totalSize = owned.reduce((sum, i) => sum + i.record.size, 0);
+  const sharedIn = list.length - owned.length;
   const q = query.trim().toLowerCase();
   const visible = q ? list.filter((i) => i.meta.name.toLowerCase().includes(q)) : list;
   const browse = () => !busy && inputRef.current.click();
@@ -174,7 +182,8 @@ export default function Files({ keys }) {
           <h1>Files</h1>
           <p className="muted">
             {items
-              ? `${list.length} ${list.length === 1 ? 'file' : 'files'}, ${formatBytes(totalSize)} stored`
+              ? `${owned.length} ${owned.length === 1 ? 'file' : 'files'}, ${formatBytes(totalSize)} stored` +
+                (sharedIn ? `, ${sharedIn} shared with you` : '')
               : 'Loading'}
           </p>
         </div>
@@ -269,6 +278,18 @@ export default function Files({ keys }) {
                         <span className="file-sub">
                           {formatBytes(item.record.size)}, {created}
                         </span>
+                        {!item.record.owned ? (
+                          <span className="shared-tag">
+                            <Icon name="users" size={13} />
+                            Shared by {item.record.sharedBy.login ? `@${item.record.sharedBy.login}` : item.record.sharedBy.name}
+                          </span>
+                        ) : item.record.shareCount > 0 ? (
+                          <span className="shared-tag">
+                            <Icon name="users" size={13} />
+                            Shared with {item.record.shareCount}{' '}
+                            {item.record.shareCount === 1 ? 'person' : 'people'}
+                          </span>
+                        ) : null}
                       </td>
                       <td className="col-type">
                         <span className="type-tag">{fileType(item.meta.name)}</span>
@@ -285,6 +306,16 @@ export default function Files({ keys }) {
                           {working ? <Spinner size={13} /> : <Icon name="download" size={15} />}
                           <span className="btn-label">Download</span>
                         </button>
+                        {item.record.owned && (
+                          <button
+                            className="btn btn-ghost btn-sm"
+                            onClick={() => setSharing(item)}
+                            aria-label={`Share ${item.meta.name}`}
+                          >
+                            <Icon name="share" size={15} />
+                            <span className="btn-label">Share</span>
+                          </button>
+                        )}
                         <button
                           className="btn btn-ghost btn-sm"
                           onClick={() => setInspect(item)}
@@ -297,10 +328,10 @@ export default function Files({ keys }) {
                           className="btn btn-ghost btn-sm btn-danger"
                           onClick={() => handleDelete(item)}
                           disabled={working}
-                          aria-label={`Delete ${item.meta.name}`}
-                          title="Delete"
+                          aria-label={`${item.record.owned ? 'Delete' : 'Remove'} ${item.meta.name}`}
+                          title={item.record.owned ? 'Delete' : 'Remove from my files'}
                         >
-                          <Icon name="trash" size={15} />
+                          <Icon name={item.record.owned ? 'trash' : 'x'} size={15} />
                         </button>
                       </td>
                     </tr>
@@ -312,7 +343,10 @@ export default function Files({ keys }) {
         )}
       </section>
 
-      {inspect && <ServerView item={inspect} onClose={() => setInspect(null)} />}
+      {inspect && <ServerView item={inspect} keys={keys} onClose={() => setInspect(null)} />}
+      {sharing && (
+        <ShareDialog item={sharing} keys={keys} onClose={() => setSharing(null)} onChanged={refresh} />
+      )}
     </div>
   );
 }

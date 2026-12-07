@@ -1,12 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
 import { api } from '../api/client.js';
+import { ALGORITHMS } from '../crypto/cryptoService.js';
 import { Icon, Spinner } from './icons.jsx';
 
 const HEX_BYTES = 192;
 
 // Shows exactly what the server has stored for a file, to demonstrate the
 // zero-knowledge property: everything here is unreadable without the key.
-export default function ServerView({ item, onClose }) {
+export default function ServerView({ item, keys, onClose }) {
   const [hex, setHex] = useState(null); // null = loading, else { lines, more } or { error }
   const closeRef = useRef();
   const { record, meta } = item;
@@ -42,7 +43,17 @@ export default function ServerView({ item, onClose }) {
     ['File name, decrypted in your browser', meta.name, null, false],
     ['File name, as stored', short(record.encryptedMeta), 'Encrypted with AES-256-GCM', true],
     ['File ID', record.id, 'Random identifier, unrelated to the file name', true],
-    ['Wrapped file key', short(record.wrappedKey), 'AES key, encrypted with your RSA-OAEP public key', true],
+    [
+      record.owned ? 'Wrapped file key' : 'Your wrapped file key',
+      short(record.wrappedKey),
+      keys.algorithm === 'ECDH-P256'
+        ? 'AES key, wrapped with ECDH P-256 + HKDF + AES-KW for your public key'
+        : `AES key, encrypted with your ${ALGORITHMS[keys.algorithm].label} public key`,
+      true,
+    ],
+    ...(record.owned
+      ? [['Shared with', record.shareCount ? `${record.shareCount} ${record.shareCount === 1 ? 'person' : 'people'}` : 'No one', 'Each person has their own wrapped copy of the key', false]]
+      : [['Owner', record.sharedBy.login ? `@${record.sharedBy.login}` : record.sharedBy.name, 'They re-wrapped the file key for your public key', false]]),
     ['IV', record.iv, 'Random AES-GCM nonce', true],
     ['Size', `${record.size.toLocaleString()} bytes`, 'Visible to the server', false],
   ];

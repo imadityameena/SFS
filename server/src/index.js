@@ -7,6 +7,7 @@ import { config } from './config.js';
 import { authRouter } from './routes/auth.js';
 import { keysRouter } from './routes/keys.js';
 import { filesRouter } from './routes/files.js';
+import { usersRouter } from './routes/users.js';
 
 const app = express();
 
@@ -44,6 +45,7 @@ app.get('/api/health', (req, res) => res.json({ ok: true }));
 app.use('/api/auth', authRouter);
 app.use('/api/keys', keysRouter);
 app.use('/api/files', filesRouter);
+app.use('/api/users', usersRouter);
 app.use('/api', (req, res) => res.status(404).json({ error: 'Not found' }));
 
 // In production, this same server also serves the built React app.

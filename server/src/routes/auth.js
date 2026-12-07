@@ -88,6 +88,8 @@ authRouter.get('/github/callback', async (req, res) => {
     const user = await db.upsertUser({
       id: `github:${profile.id}`,
       name: profile.name || profile.login,
+      login: profile.login,
+      loginKey: profile.login.toLowerCase(), // for share lookups
       avatar: profile.avatar_url,
     });
 
@@ -108,7 +110,13 @@ authRouter.post('/dev-login', express.json(), async (req, res, next) => {
     return res.status(400).json({ error: 'Username: 3-30 letters, numbers, - or _' });
   }
   try {
-    const user = await db.upsertUser({ id: `dev:${username}`, name: username, avatar: null });
+    const user = await db.upsertUser({
+      id: `dev:${username}`,
+      name: username,
+      login: username,
+      loginKey: username.toLowerCase(),
+      avatar: null,
+    });
     res.json({ token: signToken(user) });
   } catch (err) {
     next(err);
@@ -122,6 +130,7 @@ authRouter.get('/me', requireAuth, async (req, res, next) => {
     res.json({
       id: user.id,
       name: user.name,
+      login: user.login,
       avatar: user.avatar,
       hasKeys: Boolean(user.keys),
     });

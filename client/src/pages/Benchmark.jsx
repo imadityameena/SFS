@@ -1,5 +1,13 @@
 import { useState } from 'react';
-import { encryptFile, decryptFile, randomBytes } from '../crypto/cryptoService.js';
+import {
+  ALGORITHMS,
+  encryptFile,
+  decryptFile,
+  generateKeyPair,
+  wrapFileKey,
+  unwrapFileKey,
+  randomBytes,
+} from '../crypto/cryptoService.js';
 import { Spinner } from '../components/icons.jsx';
 
 // Measures how much time client-side encryption adds, for several file sizes.
@@ -125,6 +133,117 @@ function SpeedChart({ rows }) {
   );
 }
 
+// RSA-3072 and ECDH P-256 give about the same security (128-bit). This
+// measures what each costs: key generation, wrapping and unwrapping a file
+// key (done once per upload / download / share), and the stored sizes.
+const KEY_RUNS = { keygen: 5, wrap: 50 };
+
+async function timeIt(n, fn) {
+  const t0 = performance.now();
+  for (let i = 0; i < n; i++) await fn();
+  return (performance.now() - t0) / n;
+}
+
+async function measureAlgorithm(name) {
+  const subtle = globalThis.crypto.subtle;
+  let pair;
+  const keygenMs = await timeIt(KEY_RUNS.keygen, async () => {
+    pair = await generateKeyPair(name);
+  });
+  const fileKey = randomBytes(32);
+  let wrapped;
+  const wrapMs = await timeIt(KEY_RUNS.wrap, async () => {
+    wrapped = await wrapFileKey(fileKey, pair.publicKey);
+  });
+  const unwrapMs = await timeIt(KEY_RUNS.wrap, () => unwrapFileKey(wrapped, pair.privateKey));
+  return {
+    name,
+    keygenMs,
+    wrapMs,
+    unwrapMs,
+    publicKeyBytes: (await subtle.exportKey('spki', pair.publicKey)).byteLength,
+    privateKeyBytes: (await subtle.exportKey('pkcs8', pair.privateKey)).byteLength,
+    wrappedBytes: atob(wrapped).length,
+  };
+}
+
+function KeyComparison() {
+  const [rows, setRows] = useState(null);
+  const [running, setRunning] = useState(false);
+
+  async function run() {
+    setRunning(true);
+    await new Promise((r) => setTimeout(r, 30));
+    const out = [];
+    for (const name of ['RSA-OAEP-3072', 'ECDH-P256']) out.push(await measureAlgorithm(name));
+    setRows(out);
+    setRunning(false);
+  }
+
+  const metrics = [
+    ['Generate key pair', 'keygenMs', 'ms'],
+    ['Wrap a file key (upload, share)', 'wrapMs', 'ms'],
+    ['Unwrap a file key (download)', 'unwrapMs', 'ms'],
+    ['Public key size', 'publicKeyBytes', 'B'],
+    ['Private key size', 'privateKeyBytes', 'B'],
+    ['Wrapped key per file', 'wrappedBytes', 'B'],
+  ];
+  const show = (v, unit) => (unit === 'ms' ? `${v.toFixed(v < 10 ? 2 : 0)} ms` : `${v} B`);
+
+  return (
+    <section className="card stack">
+      <div className="row between">
+        <div>
+          <h2>RSA vs ECC key operations</h2>
+          <p className="muted small">
+            RSA-OAEP 3072 and ECDH P-256 give about the same security. Averaged over{' '}
+            {KEY_RUNS.keygen} key pairs and {KEY_RUNS.wrap} wraps each.
+          </p>
+        </div>
+        <button className="btn btn-secondary" onClick={run} disabled={running}>
+          {running && <Spinner size={14} />}
+          {running ? 'Measuring' : rows ? 'Measure again' : 'Compare'}
+        </button>
+      </div>
+      {rows && (
+        <div className="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Operation</th>
+                {rows.map((r) => (
+                  <th key={r.name} className="num">
+                    {ALGORITHMS[r.name].label}
+                  </th>
+                ))}
+                <th className="num">ECC vs RSA</th>
+              </tr>
+            </thead>
+            <tbody>
+              {metrics.map(([label, key, unit]) => {
+                const [rsa, ecc] = rows.map((r) => r[key]);
+                const ratio = rsa / ecc;
+                return (
+                  <tr key={key}>
+                    <td>{label}</td>
+                    <td className="num">{show(rsa, unit)}</td>
+                    <td className="num">{show(ecc, unit)}</td>
+                    <td className="num">
+                      {ratio >= 1
+                        ? `${ratio.toFixed(ratio < 10 ? 1 : 0)}x ${unit === 'ms' ? 'faster' : 'smaller'}`
+                        : `${(1 / ratio).toFixed(1)}x ${unit === 'ms' ? 'slower' : 'larger'}`}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </section>
+  );
+}
+
 export default function Benchmark({ keys }) {
   const [rows, setRows] = useState([]);
   const [running, setRunning] = useState(false);
@@ -226,7 +345,8 @@ export default function Benchmark({ keys }) {
         <section className="card table-empty">
           <p>No results yet.</p>
           <p className="muted">
-            Run the benchmark to measure AES-256-GCM and RSA-OAEP time for files from 1 to 50 MB.
+            Run the benchmark to measure AES-256-GCM and {ALGORITHMS[keys.algorithm].label} time
+            for files from 1 to 50 MB.
           </p>
         </section>
       ) : (
@@ -291,6 +411,8 @@ export default function Benchmark({ keys }) {
           </>
         )
       )}
+
+      <KeyComparison />
     </div>
   );
 }

@@ -3,7 +3,8 @@
 //   mongo – MongoDB, e.g. a free MongoDB Atlas cluster (deployment)
 //
 // Note what is stored: only public keys, *encrypted* private keys, *encrypted*
-// AES keys and *encrypted* file names. Nothing here can be used to read a file.
+// AES keys (one per owner, plus one per share) and *encrypted* file names.
+// Nothing here can be used to read a file.
 import fs from 'node:fs';
 import path from 'node:path';
 import { config } from './config.js';
@@ -12,10 +13,11 @@ function jsonDb() {
   const DB_FILE = path.join(config.dataDir, 'db.json');
   fs.mkdirSync(config.dataDir, { recursive: true });
 
-  let state = { users: {}, files: {} };
+  let state = { users: {}, files: {}, shares: {} };
   if (fs.existsSync(DB_FILE)) {
-    state = JSON.parse(fs.readFileSync(DB_FILE, 'utf8'));
+    state = { ...state, ...JSON.parse(fs.readFileSync(DB_FILE, 'utf8')) };
   }
+  const shareId = (fileId, recipientId) => `${fileId}|${recipientId}`;
 
   function save() {
     // Write to a temp file then rename, so a crash can't leave half a file.
@@ -50,6 +52,40 @@ function jsonDb() {
       delete state.files[id];
       save();
     },
+
+    async findUsersByLogin(login) {
+      const key = login.toLowerCase();
+      return Object.values(state.users).filter((u) => u.loginKey === key);
+    },
+
+    // A share gives one recipient their own wrapped copy of a file's key.
+    async putShare(share) {
+      state.shares[shareId(share.fileId, share.recipientId)] = share;
+      save();
+      return share;
+    },
+    async getShare(fileId, recipientId) {
+      return state.shares[shareId(fileId, recipientId)] || null;
+    },
+    async listSharesForFile(fileId) {
+      return Object.values(state.shares).filter((s) => s.fileId === fileId);
+    },
+    async listSharesByOwner(ownerId) {
+      return Object.values(state.shares).filter((s) => s.ownerId === ownerId);
+    },
+    async listSharesForRecipient(recipientId) {
+      return Object.values(state.shares).filter((s) => s.recipientId === recipientId);
+    },
+    async deleteShare(fileId, recipientId) {
+      delete state.shares[shareId(fileId, recipientId)];
+      save();
+    },
+    async deleteSharesForFile(fileId) {
+      for (const [id, s] of Object.entries(state.shares)) {
+        if (s.fileId === fileId) delete state.shares[id];
+      }
+      save();
+    },
   };
 }
 
@@ -58,7 +94,13 @@ async function mongoDb() {
   const database = await getMongoDb();
   const users = database.collection('users');
   const files = database.collection('files');
+  const shares = database.collection('shares');
   await files.createIndex({ ownerId: 1, createdAt: -1 });
+  await users.createIndex({ loginKey: 1 });
+  await shares.createIndex({ fileId: 1 });
+  await shares.createIndex({ ownerId: 1 });
+  await shares.createIndex({ recipientId: 1 });
+  const shareId = (fileId, recipientId) => `${fileId}|${recipientId}`;
 
   // Our records use "id"; MongoDB uses "_id". Store both, return only "id".
   const clean = (doc) => {
@@ -92,6 +134,35 @@ async function mongoDb() {
     },
     async deleteFile(id) {
       await files.deleteOne({ _id: id });
+    },
+
+    async findUsersByLogin(login) {
+      const docs = await users.find({ loginKey: login.toLowerCase() }).toArray();
+      return docs.map(clean);
+    },
+
+    async putShare(share) {
+      const _id = shareId(share.fileId, share.recipientId);
+      await shares.replaceOne({ _id }, { _id, ...share }, { upsert: true });
+      return share;
+    },
+    async getShare(fileId, recipientId) {
+      return clean(await shares.findOne({ _id: shareId(fileId, recipientId) }));
+    },
+    async listSharesForFile(fileId) {
+      return (await shares.find({ fileId }).toArray()).map(clean);
+    },
+    async listSharesByOwner(ownerId) {
+      return (await shares.find({ ownerId }).toArray()).map(clean);
+    },
+    async listSharesForRecipient(recipientId) {
+      return (await shares.find({ recipientId }).toArray()).map(clean);
+    },
+    async deleteShare(fileId, recipientId) {
+      await shares.deleteOne({ _id: shareId(fileId, recipientId) });
+    },
+    async deleteSharesForFile(fileId) {
+      await shares.deleteMany({ fileId });
     },
   };
 }
