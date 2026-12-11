@@ -63,7 +63,7 @@ const noAuth = await fetch(API + '/files');
 if (noAuth.status !== 401) throw new Error('expected 401');
 ok('GET /files without token -> 401');
 
-console.log('3. Create ECDH key pair, upload encrypted private key + recovery slots');
+console.log('3. Create ECDH + ML-KEM-768 key pair, upload encrypted private key + recovery slots');
 const { bundle, publicKey, recoveryCodes } = await createKeyBundle(PASSPHRASE);
 await call('/keys', json('POST', bundle));
 ok(`key bundle stored (${bundle.algorithm}, ${recoveryCodes.length} recovery codes)`);

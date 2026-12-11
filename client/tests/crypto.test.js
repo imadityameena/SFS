@@ -17,16 +17,21 @@ import {
   keyFingerprint,
   randomBytes,
   fromBase64,
+  toBase64,
+  wrapFileKey,
+  unwrapFileKey,
 } from '../src/crypto/cryptoService.js';
+import { ml_kem768 } from '@noble/post-quantum/ml-kem.js';
 
 const PASS = 'correct horse battery staple';
-const alice = await createKeyBundle(PASS); // ECDH P-256, the default
+const alice = await createKeyBundle(PASS); // ECDH P-256 + ML-KEM-768, the default
 const bob = await createKeyBundle('bob-pass-123');
+const ecc = await createKeyBundle('ecc-pass-123', { algorithm: 'ECDH-P256' });
 const legacy = await createKeyBundle('legacy-pass-1', { algorithm: 'RSA-OAEP-3072' });
 
-test('new vaults use ECDH P-256', () => {
-  assert.equal(alice.bundle.algorithm, 'ECDH-P256');
-  assert.equal(alice.publicKey.algorithm.name, 'ECDH');
+test('new vaults use the post-quantum hybrid', () => {
+  assert.equal(alice.bundle.algorithm, 'ECDH-P256+MLKEM768');
+  assert.equal(alice.publicKey.algorithm.name, 'ECDH-P256+MLKEM768');
 });
 
 test('file round-trip: decrypt(encrypt(x)) === x', async () => {
@@ -49,14 +54,51 @@ test('a bundle without "algorithm" is read as RSA (saved before ECC support)', a
   assert.equal(keys.algorithm, 'RSA-OAEP-3072');
 });
 
-test('ECC keys and wrapped keys are much smaller than RSA', async () => {
+test('key and wrapped-key sizes for each key type', async () => {
   const data = new Uint8Array(10);
-  const ecc = await encryptFile(data, { name: 'x', type: '' }, alice.publicKey);
+  const pq = await encryptFile(data, { name: 'x', type: '' }, alice.publicKey);
+  const ec = await encryptFile(data, { name: 'x', type: '' }, ecc.publicKey);
   const rsa = await encryptFile(data, { name: 'x', type: '' }, legacy.publicKey);
-  assert.equal(fromBase64(ecc.wrappedKey).length, 105);
+  assert.equal(fromBase64(pq.wrappedKey).length, 65 + 1088 + 40);
+  assert.equal(fromBase64(ec.wrappedKey).length, 105);
   assert.equal(fromBase64(rsa.wrappedKey).length, 384);
-  assert.ok(fromBase64(alice.bundle.publicKey).length < 100);
+  assert.equal(fromBase64(alice.bundle.publicKey).length, 91 + 1184);
+  assert.ok(fromBase64(ecc.bundle.publicKey).length < 100);
   assert.ok(fromBase64(legacy.bundle.publicKey).length > 400);
+  // Fits the server's limits (wrappedKey 2048, publicKey 4096 base64 chars).
+  assert.ok(pq.wrappedKey.length <= 2048 && alice.bundle.publicKey.length <= 4096);
+});
+
+test('ECDH-only vaults (before post-quantum support) still work', async () => {
+  const original = randomBytes(4096);
+  const enc = await encryptFile(original, { name: 'e.bin', type: '' }, ecc.publicKey);
+  const { privateKey } = await unlockKeyBundle(ecc.bundle, 'ecc-pass-123');
+  assert.deepEqual(new Uint8Array(await decryptFile(enc, enc.blob, privateKey)), original);
+});
+
+test('hybrid wrap really depends on ML-KEM, not only on ECDH', async () => {
+  // Swap in a different ML-KEM public key while keeping Alice's ECDH half:
+  // Alice's private key must no longer open the result.
+  const pub = fromBase64(alice.bundle.publicKey);
+  const { publicKey: otherKem } = ml_kem768.keygen(randomBytes(64));
+  pub.set(otherKem, 91);
+  const mixed = await importPublicKey(toBase64(pub), 'ECDH-P256+MLKEM768');
+  const wrapped = await wrapFileKey(randomBytes(32), mixed);
+  await assert.rejects(unwrapFileKey(wrapped, alice.privateKey));
+});
+
+test('hybrid wrap rejects a tampered ECDH part or ML-KEM ciphertext', async () => {
+  const wrapped = fromBase64(await wrapFileKey(randomBytes(32), alice.publicKey));
+  for (const index of [64, 65 + 500]) {
+    const bad = wrapped.slice();
+    bad[index] ^= 1;
+    await assert.rejects(unwrapFileKey(toBase64(bad), alice.privateKey));
+  }
+});
+
+test('a key type mismatch is reported clearly', async () => {
+  const forEcc = await wrapFileKey(randomBytes(32), ecc.publicKey);
+  await assert.rejects(unwrapFileKey(forEcc, alice.privateKey), /does not match your key type/);
 });
 
 test('ciphertext does not contain the plaintext', async () => {
@@ -134,16 +176,22 @@ test('sharing: Bob can decrypt a file key re-wrapped for him', async () => {
   await assert.rejects(decryptFile(forBob, enc.blob, alice.privateKey));
 });
 
-test('sharing works between RSA and ECC users, both ways', async () => {
-  const original = randomBytes(512);
-  const fromRsa = await encryptFile(original, { name: 'x', type: '' }, legacy.publicKey);
-  const aliceKey = await importPublicKey(alice.bundle.publicKey, 'ECDH-P256');
-  const toEcc = { ...fromRsa, wrappedKey: await rewrapFileKey(fromRsa.wrappedKey, legacy.privateKey, aliceKey) };
-  assert.deepEqual(new Uint8Array(await decryptFile(toEcc, fromRsa.blob, alice.privateKey)), original);
-
-  const legacyKey = await importPublicKey(legacy.bundle.publicKey, 'RSA-OAEP-3072');
-  const toRsa = { ...toEcc, wrappedKey: await rewrapFileKey(toEcc.wrappedKey, alice.privateKey, legacyKey) };
-  assert.deepEqual(new Uint8Array(await decryptFile(toRsa, fromRsa.blob, legacy.privateKey)), original);
+test('sharing works between every pair of key types', async () => {
+  const users = [alice, ecc, legacy];
+  for (const from of users) {
+    const original = randomBytes(512);
+    const enc = await encryptFile(original, { name: 'x', type: '' }, from.publicKey);
+    for (const to of users) {
+      if (to === from) continue;
+      const theirKey = await importPublicKey(to.bundle.publicKey, to.bundle.algorithm);
+      const shared = { ...enc, wrappedKey: await rewrapFileKey(enc.wrappedKey, from.privateKey, theirKey) };
+      assert.deepEqual(
+        new Uint8Array(await decryptFile(shared, enc.blob, to.privateKey)),
+        original,
+        `${from.bundle.algorithm} -> ${to.bundle.algorithm}`,
+      );
+    }
+  }
 });
 
 test('fingerprints are stable and differ between users', async () => {

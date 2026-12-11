@@ -69,9 +69,12 @@ export default function Security({ keys }) {
         </p>
         {legacy && (
           <p className="notice">
-            This vault was created with RSA-3072, before ECC support. It keeps working, including
-            sharing with ECC users. New vaults use ECDH P-256, which has much smaller keys and is
-            faster to create.
+            {keys.algorithm === 'RSA-OAEP-3072'
+              ? 'This vault was created with RSA-3072, before ECC support.'
+              : 'This vault was created with ECDH P-256, before post-quantum support.'}{' '}
+            It keeps working, including sharing with every other key type. New vaults add
+            ML-KEM-768 (NIST FIPS 203) to ECDH, so file keys stay safe even against a future
+            quantum computer.
           </p>
         )}
       </section>

@@ -5,8 +5,11 @@ The server (and AWS S3) only ever store ciphertext, so not even the server
 operator can read your files (zero-knowledge design).
 
 - **File encryption:** AES-256-GCM, a fresh random key per file
-- **Key exchange:** each file key is wrapped for the user's ECDH P-256 public key (ephemeral ECDH + HKDF-SHA256 + AES-KW).
-  Vaults created before ECC support keep using RSA-OAEP 3072, and both kinds can share with each other.
+- **Key exchange (post-quantum hybrid):** each file key is wrapped for the user's ECDH P-256 + ML-KEM-768 public key.
+  An ephemeral ECDH secret and an ML-KEM-768 (NIST FIPS 203) shared secret both go into HKDF-SHA256, which gives
+  the AES-KW key, so a file key stays safe unless both ECDH and ML-KEM are broken. ML-KEM comes from the audited
+  [`@noble/post-quantum`](https://github.com/paulmillr/noble-post-quantum) library.
+  Older vaults keep using ECDH P-256 alone or RSA-OAEP 3072, and all three kinds can share with each other.
 - **Private key protection:** encrypted with a key derived from the user's vault passphrase (PBKDF2-SHA256, 600,000 rounds)
 - **Recovery codes:** 8 one-time codes made in the browser; each protects its own copy of the private key, so a
   forgotten passphrase can be reset without the server ever being able to do it
@@ -30,7 +33,7 @@ secure-file-storage/
 │   ├── src/pages/Vault.jsx           create, unlock or recover the key pair
 │   ├── src/pages/Files.jsx           upload, list, download, share, delete
 │   ├── src/pages/Security.jsx        key fingerprint, new recovery codes
-│   ├── src/pages/Benchmark.jsx       encryption performance test, RSA vs ECC
+│   ├── src/pages/Benchmark.jsx       encryption performance test, RSA vs ECC vs post-quantum
 │   ├── src/components/ShareDialog.jsx share a file / revoke access
 │   ├── src/components/RecoveryCodes.jsx shows recovery codes once
 │   ├── src/components/ServerView.jsx shows what the server stores
@@ -137,7 +140,7 @@ MONGODB_URI=mongodb://... node scripts/zero-knowledge-check.mjs
 ```
 
 The in-app **Benchmark** tab measures encryption/decryption time for 1–50 MB
-files and can export the results as CSV. It also compares RSA-3072 and ECDH P-256:
+files and can export the results as CSV. It also compares RSA-3072, ECDH P-256 and the ECDH + ML-KEM-768 hybrid:
 key generation, wrapping and unwrapping a file key, and key sizes.
 
 ## Known limitations
@@ -146,6 +149,8 @@ key generation, wrapping and unwrapping a file key, and key sizes.
 - Revoking a share stops future downloads, but cannot take back a copy or file key the recipient already has.
 - Users are found by GitHub username (or dev login name). The server could hand out a fake public key;
   comparing fingerprints (Security tab) out of band detects this.
-- Existing RSA vaults are not converted to ECC (that would mean re-wrapping every file key).
+- Existing RSA and ECDH-only vaults are not converted to the post-quantum hybrid (that would mean re-wrapping every file key).
+- Browsers have no built-in ML-KEM yet, so the ML-KEM half of an unlocked private key is held in JavaScript memory
+  (inside a closure) rather than as a non-extractable CryptoKey. The ECDH half still is non-extractable.
 - Files are encrypted in memory in one go, so very large files (hundreds of MB) are not supported; the limit is 50 MB by default.
 - File sizes and upload times are visible to the server (only contents and names are hidden).

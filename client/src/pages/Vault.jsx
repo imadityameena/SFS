@@ -187,7 +187,8 @@ export default function Vault({ hasKeys, onUnlocked }) {
 
         {mode === 'create' && (
           <p className="body-note">
-            An ECDH P-256 key pair is generated in this browser. The private key is encrypted with
+            A post-quantum hybrid key pair (ECDH P-256 + ML-KEM-768) is generated in this browser.
+            The private key is encrypted with
             your passphrase (PBKDF2-SHA256, 600,000 iterations) and with 8 one-time recovery codes
             before it is stored on the server.
           </p>

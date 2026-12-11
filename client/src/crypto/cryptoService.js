@@ -6,8 +6,12 @@
 //
 //  Algorithms used:
 //   - AES-256-GCM  : encrypts file contents (fast, and detects tampering)
-//   - ECDH P-256 + HKDF-SHA256 + AES-KW : wraps each file's AES key for a
-//     user's public key (default for new vaults)
+//   - ECDH P-256 + ML-KEM-768 (hybrid) + HKDF-SHA256 + AES-KW : wraps each
+//     file's AES key for a user's public key (default for new vaults).
+//     ML-KEM-768 (NIST FIPS 203) resists quantum computers; ECDH is kept
+//     alongside it, so the wrap stays safe unless BOTH are broken.
+//   - ECDH P-256 alone : the same wrap without ML-KEM, for vaults created
+//     before post-quantum support
 //   - RSA-OAEP 3072 with SHA-256 : the older way to wrap file keys, still
 //     supported for vaults created before ECC support
 //   - PBKDF2-SHA256 (600,000 rounds) : turns the user's vault passphrase
@@ -26,6 +30,8 @@
 //  file itself is never re-encrypted and the server never sees the key.
 // =====================================================================
 
+import { ml_kem768 } from '@noble/post-quantum/ml-kem.js';
+
 const subtle = globalThis.crypto.subtle;
 const enc = new TextEncoder();
 
@@ -37,8 +43,14 @@ export const RSA_PARAMS = {
 };
 const ECDH_PARAMS = { name: 'ECDH', namedCurve: 'P-256' };
 
-// The two supported key types. New vaults use ECDH-P256.
+export const HYBRID_ALGORITHM = 'ECDH-P256+MLKEM768';
+
+// The supported key types. New vaults use the post-quantum hybrid.
 export const ALGORITHMS = {
+  [HYBRID_ALGORITHM]: {
+    label: 'ECDH P-256 + ML-KEM-768',
+    postQuantum: true,
+  },
   'ECDH-P256': {
     label: 'ECDH P-256',
     generate: ECDH_PARAMS,
@@ -56,7 +68,7 @@ export const ALGORITHMS = {
     privateUsages: ['decrypt'],
   },
 };
-export const DEFAULT_ALGORITHM = 'ECDH-P256';
+export const DEFAULT_ALGORITHM = HYBRID_ALGORITHM;
 const LEGACY_ALGORITHM = 'RSA-OAEP-3072'; // bundles saved before ECC support have no "algorithm"
 
 export const PBKDF2_ITERATIONS = 600_000;
@@ -65,6 +77,12 @@ const AES_KEY_BITS = 256;
 const IV_BYTES = 12; // 96-bit IV, the recommended size for GCM
 const EC_POINT_BYTES = 65; // uncompressed P-256 public key
 const ECDH_WRAP_INFO = enc.encode('sfs/ecdh-p256/file-key-wrap/v1');
+const HYBRID_WRAP_INFO = enc.encode('sfs/ecdh-p256+mlkem768/file-key-wrap/v1');
+const EC_SPKI_BYTES = 91; // P-256 SubjectPublicKeyInfo
+const KEM_PUBLIC_BYTES = ml_kem768.lengths.publicKey; // 1184
+const KEM_SEED_BYTES = ml_kem768.lengths.seed; // 64
+const KEM_CT_BYTES = ml_kem768.lengths.cipherText; // 1088
+const AES_KW_BYTES = 40; // a 32-byte key wrapped with AES-KW
 const RECOVERY_INFO = enc.encode('sfs/recovery-code/v1');
 
 // ---------- small helpers ----------
@@ -113,21 +131,67 @@ function algorithmOf(bundle) {
 
 // ---------- key pairs ----------
 
-/** Generates a key pair of the given type (extractable, so it can be saved). */
-export function generateKeyPair(algorithm = DEFAULT_ALGORITHM) {
-  const a = ALGORITHMS[algorithm];
-  return subtle.generateKey(a.generate, true, a.pairUsages);
+// Hybrid keys are stored as two parts side by side:
+//   public  = P-256 SPKI (91 B)          || ML-KEM-768 public key (1184 B)
+//   private = ML-KEM-768 seed (64 B)     || P-256 PKCS#8
+// The 64-byte seed regenerates the full ML-KEM key pair (FIPS 203 keygen).
+
+/**
+ * Generates a new key pair of the given type and returns it in its stored
+ * form: { publicKeyDer, privateKeyDer } (SPKI / PKCS#8, or the hybrid
+ * layout above).
+ */
+export async function generateKeyMaterial(algorithm = DEFAULT_ALGORITHM) {
+  const ec = algorithm === HYBRID_ALGORITHM ? ECDH_PARAMS : ALGORITHMS[algorithm].generate;
+  const usages = algorithm === HYBRID_ALGORITHM ? ['deriveBits'] : ALGORITHMS[algorithm].pairUsages;
+  const pair = await subtle.generateKey(ec, true, usages);
+  const publicKeyDer = new Uint8Array(await subtle.exportKey('spki', pair.publicKey));
+  const privateKeyDer = new Uint8Array(await subtle.exportKey('pkcs8', pair.privateKey));
+  if (algorithm !== HYBRID_ALGORITHM) return { publicKeyDer, privateKeyDer };
+
+  const seed = randomBytes(KEM_SEED_BYTES);
+  const { publicKey: kemPublic } = ml_kem768.keygen(seed);
+  return {
+    publicKeyDer: concat(publicKeyDer, kemPublic),
+    privateKeyDer: concat(seed, privateKeyDer),
+  };
 }
 
-/** Imports a user's public key from its base64 SPKI form. */
-export function importPublicKey(publicKeyB64, algorithm = LEGACY_ALGORITHM) {
+/** Imports a user's public key from its stored base64 form. */
+export async function importPublicKey(publicKeyB64, algorithm = LEGACY_ALGORITHM) {
+  const bytes = fromBase64(publicKeyB64);
+  if (algorithm === HYBRID_ALGORITHM) {
+    if (bytes.length !== EC_SPKI_BYTES + KEM_PUBLIC_BYTES) throw new Error('Invalid hybrid public key');
+    return Object.freeze({
+      type: 'public',
+      algorithm: { name: HYBRID_ALGORITHM },
+      ec: await subtle.importKey('spki', bytes.slice(0, EC_SPKI_BYTES), ECDH_PARAMS, true, []),
+      kem: bytes.slice(EC_SPKI_BYTES),
+    });
+  }
   const a = ALGORITHMS[algorithm];
-  return subtle.importKey('spki', fromBase64(publicKeyB64), a.import, true, a.publicUsages);
+  return subtle.importKey('spki', bytes, a.import, true, a.publicUsages);
 }
 
 // Re-import as NON-extractable: once unlocked, page scripts can use the
 // key but cannot export its raw bytes.
-function importPrivateKey(der, algorithm) {
+//
+// Web Crypto has no ML-KEM yet in every browser, so the ML-KEM secret key
+// lives in JavaScript memory, inside a closure that only exposes
+// decapsulate(). The ECDH half stays a non-extractable CryptoKey, so
+// script injected into the page cannot take a usable copy of the whole key.
+export async function importPrivateKey(der, algorithm) {
+  if (algorithm === HYBRID_ALGORITHM) {
+    const bytes = new Uint8Array(der);
+    const { secretKey } = ml_kem768.keygen(bytes.slice(0, KEM_SEED_BYTES));
+    return Object.freeze({
+      type: 'private',
+      extractable: false,
+      algorithm: { name: HYBRID_ALGORITHM },
+      ec: await subtle.importKey('pkcs8', bytes.slice(KEM_SEED_BYTES), ECDH_PARAMS, false, ['deriveBits']),
+      decapsulate: (cipherText) => ml_kem768.decapsulate(cipherText, secretKey),
+    });
+  }
   const a = ALGORITHMS[algorithm];
   return subtle.importKey('pkcs8', der, a.import, false, a.privateUsages);
 }
@@ -264,9 +328,7 @@ export async function createKeyBundle(
   passphrase,
   { algorithm = DEFAULT_ALGORITHM, recoveryCodes = RECOVERY_CODE_COUNT } = {},
 ) {
-  const keyPair = await generateKeyPair(algorithm);
-  const publicKeyDer = await subtle.exportKey('spki', keyPair.publicKey);
-  const privateKeyDer = await subtle.exportKey('pkcs8', keyPair.privateKey);
+  const { publicKeyDer, privateKeyDer } = await generateKeyMaterial(algorithm);
 
   const { codes, slots } = await makeRecoverySlots(privateKeyDer, recoveryCodes);
   const bundle = {
@@ -326,11 +388,22 @@ export async function regenerateRecoveryCodes(bundle, passphrase, count = RECOVE
 
 // ECDH-ES: a fresh ephemeral key pair per wrap. The shared secret goes
 // through HKDF (salted with the ephemeral public key) to give an AES-KW key.
-async function ecdhKek(privateKey, publicKey, ephemeralRaw, usage) {
-  const secret = await subtle.deriveBits({ name: 'ECDH', public: publicKey }, privateKey, 256);
-  const base = await subtle.importKey('raw', secret, 'HKDF', false, ['deriveKey']);
+//
+// The hybrid wrap adds an ML-KEM-768 encapsulation to the same recipient
+// and feeds BOTH shared secrets into HKDF:
+//   KEK = HKDF-SHA256(ikm = ecdhSecret || kemSecret,
+//                     salt = ephemeral public key || ML-KEM ciphertext)
+// An attacker has to recover both secrets to get the KEK, so a quantum
+// computer that breaks ECDH alone learns nothing.
+
+function ecdhSecret(privateKey, publicKey) {
+  return subtle.deriveBits({ name: 'ECDH', public: publicKey }, privateKey, 256);
+}
+
+async function deriveKek(ikm, salt, info, usage) {
+  const base = await subtle.importKey('raw', ikm, 'HKDF', false, ['deriveKey']);
   return subtle.deriveKey(
-    { name: 'HKDF', hash: 'SHA-256', salt: ephemeralRaw, info: ECDH_WRAP_INFO },
+    { name: 'HKDF', hash: 'SHA-256', salt, info },
     base,
     { name: 'AES-KW', length: 256 },
     false,
@@ -338,20 +411,43 @@ async function ecdhKek(privateKey, publicKey, ephemeralRaw, usage) {
   );
 }
 
+async function aesKwWrap(rawFileKey, kek) {
+  const fileKey = await subtle.importKey('raw', rawFileKey, 'AES-GCM', true, ['encrypt']);
+  return subtle.wrapKey('raw', fileKey, kek, 'AES-KW');
+}
+
+async function aesKwUnwrap(wrapped, kek) {
+  const key = await subtle.unwrapKey('raw', wrapped, kek, 'AES-KW', 'AES-GCM', true, ['decrypt']);
+  return new Uint8Array(await subtle.exportKey('raw', key));
+}
+
 /**
  * Encrypts raw AES key bytes so only the holder of publicKey's private key
- * can read them. ECDH output: ephemeral public key (65 B) || AES-KW (40 B).
+ * can read them. Output layouts:
+ *   ECDH:   ephemeral public key (65 B) || AES-KW (40 B)
+ *   hybrid: ephemeral public key (65 B) || ML-KEM ciphertext (1088 B) || AES-KW (40 B)
  */
 export async function wrapFileKey(rawFileKey, publicKey) {
   if (publicKey.algorithm.name === 'RSA-OAEP') {
     return toBase64(await subtle.encrypt({ name: 'RSA-OAEP' }, publicKey, rawFileKey));
   }
+  const hybrid = publicKey.algorithm.name === HYBRID_ALGORITHM;
   const eph = await subtle.generateKey(ECDH_PARAMS, true, ['deriveBits']);
   const ephRaw = new Uint8Array(await subtle.exportKey('raw', eph.publicKey));
-  const kek = await ecdhKek(eph.privateKey, publicKey, ephRaw, 'wrapKey');
-  const fileKey = await subtle.importKey('raw', rawFileKey, 'AES-GCM', true, ['encrypt']);
-  const wrapped = await subtle.wrapKey('raw', fileKey, kek, 'AES-KW');
-  return toBase64(concat(ephRaw, wrapped));
+  const ecSecret = await ecdhSecret(eph.privateKey, hybrid ? publicKey.ec : publicKey);
+
+  if (!hybrid) {
+    const kek = await deriveKek(ecSecret, ephRaw, ECDH_WRAP_INFO, 'wrapKey');
+    return toBase64(concat(ephRaw, await aesKwWrap(rawFileKey, kek)));
+  }
+  const { cipherText, sharedSecret } = ml_kem768.encapsulate(publicKey.kem);
+  const kek = await deriveKek(
+    concat(ecSecret, sharedSecret),
+    concat(ephRaw, cipherText),
+    HYBRID_WRAP_INFO,
+    'wrapKey',
+  );
+  return toBase64(concat(ephRaw, cipherText, await aesKwWrap(rawFileKey, kek)));
 }
 
 /** Reverses wrapFileKey. Returns the raw AES key bytes. */
@@ -360,20 +456,29 @@ export async function unwrapFileKey(wrappedKeyB64, privateKey) {
   if (privateKey.algorithm.name === 'RSA-OAEP') {
     return new Uint8Array(await subtle.decrypt({ name: 'RSA-OAEP' }, privateKey, data));
   }
-  if (data.length !== EC_POINT_BYTES + 40) throw new Error('Wrapped key does not match your key type');
+  const hybrid = privateKey.algorithm.name === HYBRID_ALGORITHM;
+  const kemBytes = hybrid ? KEM_CT_BYTES : 0;
+  if (data.length !== EC_POINT_BYTES + kemBytes + AES_KW_BYTES) {
+    throw new Error('Wrapped key does not match your key type');
+  }
   const ephRaw = data.slice(0, EC_POINT_BYTES);
   const ephPublic = await subtle.importKey('raw', ephRaw, ECDH_PARAMS, false, []);
-  const kek = await ecdhKek(privateKey, ephPublic, ephRaw, 'unwrapKey');
-  const key = await subtle.unwrapKey(
-    'raw',
-    data.slice(EC_POINT_BYTES),
-    kek,
-    'AES-KW',
-    'AES-GCM',
-    true,
-    ['decrypt'],
+  const ecSecret = await ecdhSecret(hybrid ? privateKey.ec : privateKey, ephPublic);
+  const wrapped = data.slice(EC_POINT_BYTES + kemBytes);
+
+  if (!hybrid) {
+    return aesKwUnwrap(wrapped, await deriveKek(ecSecret, ephRaw, ECDH_WRAP_INFO, 'unwrapKey'));
+  }
+  // A tampered ML-KEM ciphertext yields a random secret (implicit
+  // rejection), so the AES-KW integrity check below fails.
+  const cipherText = data.slice(EC_POINT_BYTES, EC_POINT_BYTES + KEM_CT_BYTES);
+  const kek = await deriveKek(
+    concat(ecSecret, privateKey.decapsulate(cipherText)),
+    concat(ephRaw, cipherText),
+    HYBRID_WRAP_INFO,
+    'unwrapKey',
   );
-  return new Uint8Array(await subtle.exportKey('raw', key));
+  return aesKwUnwrap(wrapped, kek);
 }
 
 async function fileKeyFor(wrappedKeyB64, privateKey) {
@@ -402,7 +507,7 @@ async function aesEncrypt(key, data) {
  * Encrypts one file for upload.
  * @param {ArrayBuffer} fileBytes  the plaintext file contents
  * @param {{name: string, type: string}} meta  file name and MIME type
- * @param {CryptoKey} publicKey  the owner's public key (ECDH or RSA)
+ * @param {CryptoKey|object} publicKey  the owner's public key (hybrid, ECDH or RSA)
  */
 export async function encryptFile(fileBytes, meta, publicKey) {
   // 1. Fresh random AES-256 key for this file only.

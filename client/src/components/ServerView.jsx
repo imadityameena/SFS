@@ -46,9 +46,9 @@ export default function ServerView({ item, keys, onClose }) {
     [
       record.owned ? 'Wrapped file key' : 'Your wrapped file key',
       short(record.wrappedKey),
-      keys.algorithm === 'ECDH-P256'
-        ? 'AES key, wrapped with ECDH P-256 + HKDF + AES-KW for your public key'
-        : `AES key, encrypted with your ${ALGORITHMS[keys.algorithm].label} public key`,
+      keys.algorithm === 'RSA-OAEP-3072'
+        ? `AES key, encrypted with your ${ALGORITHMS[keys.algorithm].label} public key`
+        : `AES key, wrapped with ${ALGORITHMS[keys.algorithm].label} + HKDF + AES-KW for your public key`,
       true,
     ],
     ...(record.owned

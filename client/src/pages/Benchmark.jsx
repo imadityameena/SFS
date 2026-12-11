@@ -3,7 +3,10 @@ import {
   ALGORITHMS,
   encryptFile,
   decryptFile,
-  generateKeyPair,
+  generateKeyMaterial,
+  importPublicKey,
+  importPrivateKey,
+  toBase64,
   wrapFileKey,
   unwrapFileKey,
   randomBytes,
@@ -133,10 +136,12 @@ function SpeedChart({ rows }) {
   );
 }
 
-// RSA-3072 and ECDH P-256 give about the same security (128-bit). This
+// RSA-3072 and ECDH P-256 give about the same classical security (128-bit);
+// the hybrid adds ML-KEM-768 for protection against quantum computers. This
 // measures what each costs: key generation, wrapping and unwrapping a file
 // key (done once per upload / download / share), and the stored sizes.
 const KEY_RUNS = { keygen: 5, wrap: 50 };
+const COMPARED = ['RSA-OAEP-3072', 'ECDH-P256', 'ECDH-P256+MLKEM768'];
 
 async function timeIt(n, fn) {
   const t0 = performance.now();
@@ -145,24 +150,25 @@ async function timeIt(n, fn) {
 }
 
 async function measureAlgorithm(name) {
-  const subtle = globalThis.crypto.subtle;
-  let pair;
+  let material;
   const keygenMs = await timeIt(KEY_RUNS.keygen, async () => {
-    pair = await generateKeyPair(name);
+    material = await generateKeyMaterial(name);
   });
+  const publicKey = await importPublicKey(toBase64(material.publicKeyDer), name);
+  const privateKey = await importPrivateKey(material.privateKeyDer, name);
   const fileKey = randomBytes(32);
   let wrapped;
   const wrapMs = await timeIt(KEY_RUNS.wrap, async () => {
-    wrapped = await wrapFileKey(fileKey, pair.publicKey);
+    wrapped = await wrapFileKey(fileKey, publicKey);
   });
-  const unwrapMs = await timeIt(KEY_RUNS.wrap, () => unwrapFileKey(wrapped, pair.privateKey));
+  const unwrapMs = await timeIt(KEY_RUNS.wrap, () => unwrapFileKey(wrapped, privateKey));
   return {
     name,
     keygenMs,
     wrapMs,
     unwrapMs,
-    publicKeyBytes: (await subtle.exportKey('spki', pair.publicKey)).byteLength,
-    privateKeyBytes: (await subtle.exportKey('pkcs8', pair.privateKey)).byteLength,
+    publicKeyBytes: material.publicKeyDer.byteLength,
+    privateKeyBytes: material.privateKeyDer.byteLength,
     wrappedBytes: atob(wrapped).length,
   };
 }
@@ -175,7 +181,7 @@ function KeyComparison() {
     setRunning(true);
     await new Promise((r) => setTimeout(r, 30));
     const out = [];
-    for (const name of ['RSA-OAEP-3072', 'ECDH-P256']) out.push(await measureAlgorithm(name));
+    for (const name of COMPARED) out.push(await measureAlgorithm(name));
     setRows(out);
     setRunning(false);
   }
@@ -194,9 +200,10 @@ function KeyComparison() {
     <section className="card stack">
       <div className="row between">
         <div>
-          <h2>RSA vs ECC key operations</h2>
+          <h2>RSA vs ECC vs post-quantum key operations</h2>
           <p className="muted small">
-            RSA-OAEP 3072 and ECDH P-256 give about the same security. Averaged over{' '}
+            RSA-OAEP 3072 and ECDH P-256 give about the same classical security; the hybrid adds
+            ML-KEM-768 so file keys also resist quantum computers. Averaged over{' '}
             {KEY_RUNS.keygen} key pairs and {KEY_RUNS.wrap} wraps each.
           </p>
         </div>
@@ -216,23 +223,18 @@ function KeyComparison() {
                     {ALGORITHMS[r.name].label}
                   </th>
                 ))}
-                <th className="num">ECC vs RSA</th>
               </tr>
             </thead>
             <tbody>
               {metrics.map(([label, key, unit]) => {
-                const [rsa, ecc] = rows.map((r) => r[key]);
-                const ratio = rsa / ecc;
                 return (
                   <tr key={key}>
                     <td>{label}</td>
-                    <td className="num">{show(rsa, unit)}</td>
-                    <td className="num">{show(ecc, unit)}</td>
-                    <td className="num">
-                      {ratio >= 1
-                        ? `${ratio.toFixed(ratio < 10 ? 1 : 0)}x ${unit === 'ms' ? 'faster' : 'smaller'}`
-                        : `${(1 / ratio).toFixed(1)}x ${unit === 'ms' ? 'slower' : 'larger'}`}
-                    </td>
+                    {rows.map((r) => (
+                      <td key={r.name} className="num">
+                        {show(r[key], unit)}
+                      </td>
+                    ))}
                   </tr>
                 );
               })}

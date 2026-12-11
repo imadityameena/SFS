@@ -9,7 +9,7 @@ import { requireAuth } from '../middleware/auth.js';
 export const keysRouter = express.Router();
 keysRouter.use(requireAuth);
 
-const ALGORITHMS = ['ECDH-P256', 'RSA-OAEP-3072'];
+const ALGORITHMS = ['ECDH-P256+MLKEM768', 'ECDH-P256', 'RSA-OAEP-3072'];
 const MAX_RECOVERY_CODES = 16;
 
 const BASE64 = /^[A-Za-z0-9+/]+={0,2}$/;
